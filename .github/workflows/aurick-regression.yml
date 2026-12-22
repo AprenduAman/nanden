@@ -11,7 +11,7 @@ jobs:
           AURICK_BASE_URL: ${{ secrets.AURICK_BASE_URL }}
           AURICK_API_KEY: ${{ secrets.AURICK_API_KEY }}
         run: |
-          AURICK_BASE_URL="${AURICK_BASE_URL:-https://api.aurick.team/api}"
+          AURICK_BASE_URL="${AURICK_BASE_URL:-https://api.aurick.ai/api}"
           : "${AURICK_API_KEY:?set AURICK_API_KEY secret}"
           RUN_ID=$(curl --fail -sS -X POST "$AURICK_BASE_URL/cicd/v1/projects/e8308586-3d74-4be9-868e-07c3f2c45da7/runs" \
             -H "x-api-key: $AURICK_API_KEY" \
