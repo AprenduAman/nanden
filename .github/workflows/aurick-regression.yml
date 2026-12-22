@@ -1,0 +1,31 @@
+# Save this file as: .github/workflows/aurick-regression.yml
+name: Aurick test run
+on:
+  workflow_dispatch:
+jobs:
+  aurick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Aurick execution
+        env:
+          AURICK_BASE_URL: ${{ secrets.AURICK_BASE_URL }}
+          AURICK_API_KEY: ${{ secrets.AURICK_API_KEY }}
+        run: |
+          AURICK_BASE_URL="${AURICK_BASE_URL:-https://api.aurick.team/api}"
+          : "${AURICK_API_KEY:?set AURICK_API_KEY secret}"
+          RUN_ID=$(curl --fail -sS -X POST "$AURICK_BASE_URL/cicd/v1/projects/e8308586-3d74-4be9-868e-07c3f2c45da7/runs" \
+            -H "x-api-key: $AURICK_API_KEY" \
+            -H "Content-Type: application/json" \
+            -H "Idempotency-Key: cicd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            -d '{"pipeline":"auto","plan_batch":"regression","include_manual_test_cases":false,"execution_scope":"full","metadata":{"ci_provider":"github_actions"}}' | jq -r '.aurick_run_id')
+          LAST_SEQ=0
+          until STATE=$(curl -sS "$AURICK_BASE_URL/cicd/v1/runs/$RUN_ID" -H "x-api-key: $AURICK_API_KEY" | jq -r '.data.state'); [ "$STATE" = "completed" ] || [ "$STATE" = "cancelled" ]; do
+            timeout 4 curl -sS -N "$AURICK_BASE_URL/cicd/v1/runs/$RUN_ID/events" -H "x-api-key: $AURICK_API_KEY" -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 15 | while read -r line || true; do
+              case "$line" in data:*) echo "[aurick] ${line#data: }" ;; esac
+            done || true
+            sleep 15
+          done
+          CONCLUSION=$(curl -sS "$AURICK_BASE_URL/cicd/v1/runs/$RUN_ID" -H "x-api-key: $AURICK_API_KEY" | jq -r '.data.conclusion')
+          DETAIL=$(curl -sS "$AURICK_BASE_URL/cicd/v1/runs/$RUN_ID" -H "x-api-key: $AURICK_API_KEY" | jq -r '.data.status_detail // empty')
+          [ -n "$DETAIL" ] && [ "$DETAIL" != "null" ] && echo "$DETAIL"
+          test "$CONCLUSION" = "success"
