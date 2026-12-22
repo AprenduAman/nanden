@@ -11,21 +11,92 @@ jobs:
           AURICK_BASE_URL: ${{ secrets.AURICK_BASE_URL }}
           AURICK_API_KEY: ${{ secrets.AURICK_API_KEY }}
         run: |
+          set -euo pipefail
+          aurick_api_base() { echo "${AURICK_BASE_URL:-${BASE_URL:-}}"; }
+aurick_api_key() { echo "${AURICK_API_KEY:-${API_KEY:-}}"; }
+
+aurick_print_post_error() {
+  local HTTP="$1" BODY="$2" MSG
+  echo "[aurick] POST /runs failed (HTTP $HTTP)"
+  MSG=$(echo "$BODY" | jq -r '.error // .message // empty' 2>/dev/null || true)
+  if [ -n "$MSG" ] && [ "$MSG" != "null" ]; then
+    echo "[aurick] $MSG"
+  else
+    echo "$BODY"
+  fi
+}
+
+aurick_fetch_run_snapshot() {
+  local RID="$1"
+  curl -sS "$(aurick_api_base)/cicd/v1/runs/$RID" -H "x-api-key: $(aurick_api_key)"
+}
+
+aurick_cancel_run_if_active() {
+  local RID="$1" SNAP STATE
+  [ -n "$RID" ] || return 0
+  SNAP=$(aurick_fetch_run_snapshot "$RID" 2>/dev/null) || return 0
+  STATE=$(echo "$SNAP" | jq -r '.data.state // empty')
+  if [ "$STATE" = "in_progress" ] || [ "$STATE" = "queued" ] || [ "$STATE" = "running" ]; then
+    echo "[aurick] CI exiting — cancelling run $RID (state=$STATE)"
+    curl -sS -X POST "$(aurick_api_base)/cicd/v1/runs/$RID/cancel" \
+      -H "x-api-key: $(aurick_api_key)" -H "Content-Type: application/json" || true
+  fi
+}
+
+aurick_report_run_failure() {
+  local RID="$1" SNAP STATE CONCLUSION DETAIL ERR
+  [ -n "$RID" ] || return 0
+  SNAP=$(aurick_fetch_run_snapshot "$RID" 2>/dev/null) || { echo "[aurick] Could not load run $RID"; return 0; }
+  STATE=$(echo "$SNAP" | jq -r '.data.state // empty')
+  CONCLUSION=$(echo "$SNAP" | jq -r '.data.conclusion // empty')
+  DETAIL=$(echo "$SNAP" | jq -r '.data.status_detail // empty')
+  ERR=$(echo "$SNAP" | jq -r '.error // empty')
+  echo "[aurick] Run $RID — state=$STATE conclusion=$CONCLUSION"
+  [ -n "$DETAIL" ] && [ "$DETAIL" != "null" ] && echo "[aurick] $DETAIL"
+  [ -n "$ERR" ] && [ "$ERR" != "null" ] && echo "[aurick] $ERR"
+}
+
+aurick_on_ci_exit() {
+  local CODE=$?
+  if [ -n "${RUN_ID:-}" ]; then
+    aurick_cancel_run_if_active "$RUN_ID" || true
+    if [ "$CODE" -ne 0 ]; then
+      aurick_report_run_failure "$RUN_ID" || true
+    fi
+  fi
+  exit "$CODE"
+}
           AURICK_BASE_URL="${AURICK_BASE_URL:-https://api.aurick.ai/api}"
+          AURICK_BASE_URL="${AURICK_BASE_URL%/}"
           : "${AURICK_API_KEY:?set AURICK_API_KEY secret}"
-          RUN_ID=$(curl --fail -sS -X POST "$AURICK_BASE_URL/cicd/v1/projects/e8308586-3d74-4be9-868e-07c3f2c45da7/runs" \
-            -H "x-api-key: $AURICK_API_KEY" \
-            -H "Content-Type: application/json" \
-            -H "Idempotency-Key: cicd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            -d '{"pipeline":"auto","plan_batch":"regression","include_manual_test_cases":false,"execution_scope":"full","metadata":{"ci_provider":"github_actions"}}' | jq -r '.aurick_run_id')
+          
+START_RAW=$(curl -sS -X POST "$(aurick_api_base)/cicd/v1/projects/e8308586-3d74-4be9-868e-07c3f2c45da7/runs" \
+  -H "x-api-key: $(aurick_api_key)" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: cicd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+  -d '{"pipeline":"auto","plan_batch":"regression","include_manual_test_cases":false,"execution_scope":"full","metadata":{"ci_provider":"github_actions"}}' -w "\n__HTTP__%{http_code}")
+START_HTTP=$(echo "$START_RAW" | tail -1 | sed 's/__HTTP__//')
+START_BODY=$(echo "$START_RAW" | sed '$d')
+case "$START_HTTP" in
+  200|202) ;;
+  *) aurick_print_post_error "$START_HTTP" "$START_BODY"; exit 1 ;;
+esac
+RUN_ID=$(echo "$START_BODY" | jq -r '.aurick_run_id')
+          [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ] || { echo "[aurick] POST did not return aurick_run_id"; exit 1; }
+          echo "Started run $RUN_ID"
+          trap aurick_on_ci_exit EXIT
           LAST_SEQ=0
-          until STATE=$(curl -sS "$AURICK_BASE_URL/cicd/v1/runs/$RUN_ID" -H "x-api-key: $AURICK_API_KEY" | jq -r '.data.state'); [ "$STATE" = "completed" ] || [ "$STATE" = "cancelled" ]; do
-            timeout 4 curl -sS -N "$AURICK_BASE_URL/cicd/v1/runs/$RUN_ID/events" -H "x-api-key: $AURICK_API_KEY" -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 15 | while read -r line || true; do
+          until STATE=$(curl -sS "$(aurick_api_base)/cicd/v1/runs/$RUN_ID" -H "x-api-key: $(aurick_api_key)" | jq -r '.data.state'); [ "$STATE" = "completed" ] || [ "$STATE" = "cancelled" ]; do
+            timeout 4 curl -sS -N "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events" -H "x-api-key: $(aurick_api_key)" -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 15 | while read -r line || true; do
               case "$line" in data:*) echo "[aurick] ${line#data: }" ;; esac
             done || true
             sleep 15
           done
-          CONCLUSION=$(curl -sS "$AURICK_BASE_URL/cicd/v1/runs/$RUN_ID" -H "x-api-key: $AURICK_API_KEY" | jq -r '.data.conclusion')
-          DETAIL=$(curl -sS "$AURICK_BASE_URL/cicd/v1/runs/$RUN_ID" -H "x-api-key: $AURICK_API_KEY" | jq -r '.data.status_detail // empty')
-          [ -n "$DETAIL" ] && [ "$DETAIL" != "null" ] && echo "$DETAIL"
-          test "$CONCLUSION" = "success"
+          CONCLUSION=$(curl -sS "$(aurick_api_base)/cicd/v1/runs/$RUN_ID" -H "x-api-key: $(aurick_api_key)" | jq -r '.data.conclusion')
+          DETAIL=$(curl -sS "$(aurick_api_base)/cicd/v1/runs/$RUN_ID" -H "x-api-key: $(aurick_api_key)" | jq -r '.data.status_detail // empty')
+          echo "[aurick] Run $RUN_ID — state=$STATE conclusion=$CONCLUSION"
+          [ -n "$DETAIL" ] && [ "$DETAIL" != "null" ] && echo "[aurick] $DETAIL"
+          if [ "$CONCLUSION" != "success" ] || [ "$STATE" = "cancelled" ]; then
+            aurick_cancel_run_if_active "$RUN_ID" || true
+            exit 1
+          fi
