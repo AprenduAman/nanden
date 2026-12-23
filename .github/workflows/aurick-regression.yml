@@ -112,9 +112,23 @@ jobs:
               DETAIL=$(echo "$RESP" | jq -r '.data.status_detail // empty')
               PASSED=$(echo "$RESP" | jq -r '.data.counts.passed // 0')
               FAILED=$(echo "$RESP" | jq -r '.data.counts.failed // 0')
+              ERROR=$(echo "$RESP" | jq -r '.data.counts.error // 0')
+              BLOCKED=$(echo "$RESP" | jq -r '.data.counts.blocked // 0')
+              UNTESTED=$(echo "$RESP" | jq -r '.data.counts.untested // 0')
               PENDING=$(echo "$RESP" | jq -r '.data.counts.pending // 0')
               TOTAL=$(echo "$RESP" | jq -r '.data.counts.total // 0')
-              echo "[aurick] status=$STATUS state=$STATE passed=$PASSED failed=$FAILED pending=$PENDING total=$TOTAL"
+              echo "[aurick] status=$STATUS state=$STATE passed=$PASSED failed=$FAILED error=$ERROR blocked=$BLOCKED untested=$UNTESTED pending=$PENDING total=$TOTAL"
+              CASES=$(echo "$RESP" | jq -r '(.data.counts.by_status // {}) | to_entries | map("\(.key)=\(.value)") | join(" ")' 2>/dev/null || true)
+              if [ -n "$CASES" ] && [ "$CASES" != "null" ]; then
+                echo "[aurick] cases $CASES"
+              fi
+              BUGS_OPEN=$(echo "$RESP" | jq -r '.data.bugs_summary.open // empty' 2>/dev/null || true)
+              if [ -n "$BUGS_OPEN" ] && [ "$BUGS_OPEN" != "null" ]; then
+                BUGS_T=$(echo "$RESP" | jq -r '.data.bugs_summary.total // 0')
+                BUGS_CR=$(echo "$RESP" | jq -r '.data.bugs_summary.critical // 0')
+                BUGS_HI=$(echo "$RESP" | jq -r '.data.bugs_summary.high // 0')
+                echo "[aurick] bugs open=$BUGS_OPEN critical=$BUGS_CR high=$BUGS_HI total=$BUGS_T"
+              fi
               if [ -n "$DETAIL" ] && [ "$DETAIL" != "null" ]; then
                 echo "[aurick] $DETAIL"
               fi
