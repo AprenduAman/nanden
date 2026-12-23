@@ -73,7 +73,7 @@ jobs:
             -H "x-api-key: $(aurick_api_key)" \
             -H "Content-Type: application/json" \
             -H "Idempotency-Key: cicd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            -d '{"pipeline":"chat_engine","plan_batch":"regression","execution_scope":"full","chatbot_id":"6d75c77d-1a09-4638-bfba-bd869036f983","chatbot_version":"1.0.5","metadata":{"ci_provider":"github_actions"},"persona_mode":"base"}' -w "\n__HTTP__%{http_code}")
+            -d '{"pipeline":"chat_engine","plan_batch":"regression","execution_scope":"full","chatbot_id":"6d75c77d-1a09-4638-bfba-bd869036f983","metadata":{"ci_provider":"github_actions"},"app_version":"1.0.5","persona_mode":"base"}' -w "\n__HTTP__%{http_code}")
           START_HTTP=$(echo "$START_RAW" | tail -1 | sed 's/__HTTP__//')
           START_BODY=$(echo "$START_RAW" | sed '$d')
           case "$START_HTTP" in
@@ -94,8 +94,8 @@ jobs:
             local STALL_COUNT=0
             POLL_START=$(date +%s)
             MAX_WAIT_SEC="${AURICK_CI_MAX_WAIT_SEC:-10800}"
-            AURICK_SSE_MAX="${AURICK_CI_SSE_MAX_SEC:-6}"
-            case "$AURICK_SSE_MAX" in ''|*[!0-9]*) AURICK_SSE_MAX=6 ;; esac
+            AURICK_SSE_MAX="${AURICK_CI_SSE_MAX_SEC:-0}"
+            case "$AURICK_SSE_MAX" in ''|*[!0-9]*) AURICK_SSE_MAX=0 ;; esac
             set +e
             while true; do
               if [ "$(date +%s)" -ge "$((POLL_START + MAX_WAIT_SEC))" ]; then
@@ -143,6 +143,14 @@ jobs:
                 STALL_COUNT=0
               fi
               STALL_MAX="${AURICK_CI_STALL_CYCLES:-360}"
+              RUNNING_CNT=$(echo "$RESP" | jq -r '.data.counts.running // 0' 2>/dev/null || echo "0")
+              if [ "$PHASE" = "executing" ] && [ "$RUNNING_CNT" = "$TOTAL" ] && [ "$TOTAL" -gt 0 ]; then
+                RUNNING_STALL_MAX="${AURICK_CI_RUNNING_STALL_CYCLES:-45}"
+                if [ "$STALL_COUNT" -ge "$RUNNING_STALL_MAX" ]; then
+                  echo "[aurick] testcase counts stuck (running=$RUNNING_CNT/$TOTAL) for $STALL_COUNT cycles — check run in Aurick UI or raise AURICK_CI_RUNNING_STALL_CYCLES"
+                  return 1
+                fi
+              fi
               if [ "$STALL_COUNT" -ge "$STALL_MAX" ] && [ "$STATE" != "completed" ]; then
                 echo "[aurick] no progress for $STALL_COUNT poll cycles — ending workflow (tune AURICK_CI_STALL_CYCLES or cancel run in Aurick)"
                 return 1
@@ -168,17 +176,23 @@ jobs:
                 aurick_cancel_run_if_active "$RUN_ID" || true
                 return 1
               fi
-              echo "[aurick] tailing SSE /events (max ${AURICK_SSE_MAX}s)..."
-              while IFS= read -r line || true; do
-                case "$line" in
-                  id:*) LAST_SEQ="${line#id: }" ;;
-                  event:*) EVT="${line#event: }" ;;
-                  data:*) echo "[aurick:event:${EVT}] ${line#data: }" ;;
-                esac
-              done < <(curl -sS -N --connect-timeout 5 --max-time "$AURICK_SSE_MAX" \
-                "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events?max_duration=$AURICK_SSE_MAX" \
-                -H "x-api-key: $(aurick_api_key)" \
-                -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null) || true
+              if [ "$AURICK_SSE_MAX" -gt 0 ]; then
+                echo "[aurick] tailing SSE /events (max ${AURICK_SSE_MAX}s, optional)..."
+                _AURICK_SSE_TMP=$(mktemp 2>/dev/null) || _AURICK_SSE_TMP="/tmp/aurick-sse-${RUN_ID}-$$"
+                curl -sS -N --connect-timeout 5 --max-time "$AURICK_SSE_MAX" \
+                  "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events?max_duration=$AURICK_SSE_MAX" \
+                  -H "x-api-key: $(aurick_api_key)" \
+                  -H "Last-Event-ID: $LAST_SEQ" -o "$_AURICK_SSE_TMP" 2>/dev/null || true
+                while IFS= read -r line || true; do
+                  case "$line" in
+                    id:*) LAST_SEQ="${line#id: }" ;;
+                    event:*) EVT="${line#event: }" ;;
+                    data:*) echo "[aurick:event:${EVT}] ${line#data: }" ;;
+                  esac
+                done < "$_AURICK_SSE_TMP" 2>/dev/null || true
+                rm -f "$_AURICK_SSE_TMP" 2>/dev/null || true
+                echo "[aurick] SSE tail done"
+              fi
               sleep 2
             done
           }
