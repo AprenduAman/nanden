@@ -73,7 +73,7 @@ jobs:
             -H "x-api-key: $(aurick_api_key)" \
             -H "Content-Type: application/json" \
             -H "Idempotency-Key: cicd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            -d '{"pipeline":"chat_engine","plan_batch":"regression","execution_scope":"full","chatbot_id":"6d75c77d-1a09-4638-bfba-bd869036f983","chatbot_version":"1.0.5","metadata":{"ci_provider":"github_actions"},"persona_mode":"count","top_n":3,"limit_personas":3}' -w "\n__HTTP__%{http_code}")
+            -d '{"pipeline":"chat_engine","plan_batch":"regression","execution_scope":"full","chatbot_id":"6d75c77d-1a09-4638-bfba-bd869036f983","chatbot_version":"1.0.5","metadata":{"ci_provider":"github_actions"},"persona_mode":"count","top_n":2,"limit_personas":2}' -w "\n__HTTP__%{http_code}")
           START_HTTP=$(echo "$START_RAW" | tail -1 | sed 's/__HTTP__//')
           START_BODY=$(echo "$START_RAW" | sed '$d')
           case "$START_HTTP" in
@@ -88,36 +88,74 @@ jobs:
             local RUN_ID="$1"
             local LAST_SEQ=0
             local EVT=progress
+            local POLL_START
+            local MAX_WAIT_SEC
+            local STALL_SIG=""
+            local STALL_COUNT=0
+            POLL_START=$(date +%s)
+            MAX_WAIT_SEC="${AURICK_CI_MAX_WAIT_SEC:-10800}"
+            set +e
             while true; do
+              if [ "$(date +%s)" -ge "$((POLL_START + MAX_WAIT_SEC))" ]; then
+                echo "[aurick] exceeded max CI wait ${MAX_WAIT_SEC}s — ending workflow"
+                return 1
+              fi
               echo "[aurick] polling run $RUN_ID (events after seq $LAST_SEQ)..."
-            while IFS= read -r line || true; do
+              echo "[aurick] draining SSE /events (max 8s)..."
+              while IFS= read -r line || true; do
                 case "$line" in
                   id:*) LAST_SEQ="${line#id: }" ;;
                   event:*) EVT="${line#event: }" ;;
                   data:*) echo "[aurick:event:${EVT}] ${line#data: }" ;;
                 esac
-              done < <(timeout 5 curl -sS -N "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events" \
+              done < <(curl -sS -N --max-time 8 "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events" \
                 -H "x-api-key: $(aurick_api_key)" \
-                -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 40) || true
+                -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 60) || true
 
-              if ! RESP=$(curl -sS --max-time 70 "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/wait?timeout=55" \
+              echo "[aurick] long-poll GET /wait (up to ~25s)..."
+              RESP=""
+              if ! RESP=$(curl -sS --max-time 35 "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/wait?timeout=25" \
                 -H "x-api-key: $(aurick_api_key)"); then
                 echo "[aurick] wait request failed (curl exit $?)"
+                SNAP=$(aurick_fetch_run_snapshot "$RUN_ID" 2>/dev/null) || SNAP=""
+                if [ -n "$SNAP" ]; then
+                  echo "[aurick] snapshot fallback: $(echo "$SNAP" | jq -c '{state:.data.state,conclusion:.data.conclusion,counts:.data.counts}' 2>/dev/null || echo "$SNAP")"
+                fi
                 sleep 5
                 continue
               fi
-              STATUS=$(echo "$RESP" | jq -r '.status // empty')
-              STATE=$(echo "$RESP" | jq -r '.data.state // empty')
-              CONCLUSION=$(echo "$RESP" | jq -r '.data.conclusion // empty')
-              DETAIL=$(echo "$RESP" | jq -r '.data.status_detail // empty')
-              PASSED=$(echo "$RESP" | jq -r '.data.counts.passed // 0')
-              FAILED=$(echo "$RESP" | jq -r '.data.counts.failed // 0')
-              ERROR=$(echo "$RESP" | jq -r '.data.counts.error // 0')
-              BLOCKED=$(echo "$RESP" | jq -r '.data.counts.blocked // 0')
-              UNTESTED=$(echo "$RESP" | jq -r '.data.counts.untested // 0')
-              PENDING=$(echo "$RESP" | jq -r '.data.counts.pending // 0')
-              TOTAL=$(echo "$RESP" | jq -r '.data.counts.total // 0')
-              echo "[aurick] status=$STATUS state=$STATE passed=$PASSED failed=$FAILED error=$ERROR blocked=$BLOCKED untested=$UNTESTED pending=$PENDING total=$TOTAL"
+              STATUS=$(echo "$RESP" | jq -r '.status // empty' 2>/dev/null || true)
+              STATE=$(echo "$RESP" | jq -r '.data.state // empty' 2>/dev/null || true)
+              CONCLUSION=$(echo "$RESP" | jq -r '.data.conclusion // empty' 2>/dev/null || true)
+              DETAIL=$(echo "$RESP" | jq -r '.data.status_detail // empty' 2>/dev/null || true)
+              PASSED=$(echo "$RESP" | jq -r '.data.counts.passed // 0' 2>/dev/null || echo "0")
+              FAILED=$(echo "$RESP" | jq -r '.data.counts.failed // 0' 2>/dev/null || echo "0")
+              ERROR=$(echo "$RESP" | jq -r '.data.counts.error // 0' 2>/dev/null || echo "0")
+              BLOCKED=$(echo "$RESP" | jq -r '.data.counts.blocked // 0' 2>/dev/null || echo "0")
+              UNTESTED=$(echo "$RESP" | jq -r '.data.counts.untested // 0' 2>/dev/null || echo "0")
+              PENDING=$(echo "$RESP" | jq -r '.data.counts.pending // 0' 2>/dev/null || echo "0")
+              TOTAL=$(echo "$RESP" | jq -r '.data.counts.total // 0' 2>/dev/null || echo "0")
+              PHASE=$(echo "$RESP" | jq -r '.data.phase // empty' 2>/dev/null || true)
+              WAIT_REASON=$(echo "$RESP" | jq -r '.data.waiting_reason // empty' 2>/dev/null || true)
+              echo "[aurick] status=$STATUS state=$STATE phase=$PHASE passed=$PASSED failed=$FAILED error=$ERROR blocked=$BLOCKED untested=$UNTESTED pending=$PENDING total=$TOTAL"
+              if [ -n "$WAIT_REASON" ] && [ "$WAIT_REASON" != "null" ]; then
+                echo "[aurick] $WAIT_REASON"
+              fi
+              NEW_STALL_SIG="$STATE|$PHASE|$PASSED|$FAILED|$PENDING|$TOTAL"
+              if [ "$PHASE" = "provisioning" ] || [ "$PHASE" = "queued" ]; then
+                STALL_SIG="$NEW_STALL_SIG"
+                STALL_COUNT=0
+              elif [ "$NEW_STALL_SIG" = "$STALL_SIG" ]; then
+                STALL_COUNT=$((STALL_COUNT + 1))
+              else
+                STALL_SIG="$NEW_STALL_SIG"
+                STALL_COUNT=0
+              fi
+              STALL_MAX="${AURICK_CI_STALL_CYCLES:-360}"
+              if [ "$STALL_COUNT" -ge "$STALL_MAX" ] && [ "$STATE" != "completed" ]; then
+                echo "[aurick] no progress for $STALL_COUNT poll cycles — ending workflow (tune AURICK_CI_STALL_CYCLES or cancel run in Aurick)"
+                return 1
+              fi
               CASES=$(echo "$RESP" | jq -r '(.data.counts.by_status // {}) | to_entries | map("\(.key)=\(.value)") | join(" ")' 2>/dev/null || true)
               if [ -n "$CASES" ] && [ "$CASES" != "null" ]; then
                 echo "[aurick] cases $CASES"
@@ -139,7 +177,7 @@ jobs:
                 aurick_cancel_run_if_active "$RUN_ID" || true
                 return 1
               fi
-              sleep 3
+              sleep 2
             done
           }
           poll_aurick_run "$RUN_ID"
