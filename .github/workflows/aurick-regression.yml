@@ -69,11 +69,11 @@ jobs:
           AURICK_BASE_URL="${AURICK_BASE_URL:-https://api.aurick.ai/api}"
           AURICK_BASE_URL="${AURICK_BASE_URL%/}"
           : "${AURICK_API_KEY:?set AURICK_API_KEY secret}"
-          START_RAW=$(curl -sS -X POST "$(aurick_api_base)/cicd/v1/projects/e8308586-3d74-4be9-868e-07c3f2c45da7/runs" \
+          START_RAW=$(curl -sS -X POST "$(aurick_api_base)/cicd/v1/projects/48612031-6d55-4b0a-bd5d-a46f89477108/runs" \
             -H "x-api-key: $(aurick_api_key)" \
             -H "Content-Type: application/json" \
             -H "Idempotency-Key: cicd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            -d '{"pipeline":"auto","plan_batch":"regression","include_manual_test_cases":false,"execution_scope":"full","metadata":{"ci_provider":"github_actions"}}' -w "\n__HTTP__%{http_code}")
+            -d '{"pipeline":"chat_engine","plan_batch":"regression","execution_scope":"full","chatbot_id":"6d75c77d-1a09-4638-bfba-bd869036f983","chatbot_version":"1.0.5","metadata":{"ci_provider":"github_actions"},"persona_mode":"count","top_n":3,"limit_personas":3}' -w "\n__HTTP__%{http_code}")
           START_HTTP=$(echo "$START_RAW" | tail -1 | sed 's/__HTTP__//')
           START_BODY=$(echo "$START_RAW" | sed '$d')
           case "$START_HTTP" in
@@ -84,18 +84,36 @@ jobs:
           [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ] || { echo "[aurick] POST did not return aurick_run_id"; exit 1; }
           echo "Started run $RUN_ID"
           trap aurick_on_ci_exit EXIT
-          LAST_SEQ=0
-          until STATE=$(curl -sS "$(aurick_api_base)/cicd/v1/runs/$RUN_ID" -H "x-api-key: $(aurick_api_key)" | jq -r '.data.state'); [ "$STATE" = "completed" ] || [ "$STATE" = "cancelled" ]; do
-            timeout 4 curl -sS -N "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events" -H "x-api-key: $(aurick_api_key)" -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 15 | while read -r line || true; do
-              case "$line" in data:*) echo "[aurick] ${line#data: }" ;; esac
-            done || true
-            sleep 15
-          done
-          CONCLUSION=$(curl -sS "$(aurick_api_base)/cicd/v1/runs/$RUN_ID" -H "x-api-key: $(aurick_api_key)" | jq -r '.data.conclusion')
-          DETAIL=$(curl -sS "$(aurick_api_base)/cicd/v1/runs/$RUN_ID" -H "x-api-key: $(aurick_api_key)" | jq -r '.data.status_detail // empty')
-          echo "[aurick] Run $RUN_ID — state=$STATE conclusion=$CONCLUSION"
-          [ -n "$DETAIL" ] && [ "$DETAIL" != "null" ] && echo "[aurick] $DETAIL"
-          if [ "$CONCLUSION" != "success" ] || [ "$STATE" = "cancelled" ]; then
-            aurick_cancel_run_if_active "$RUN_ID" || true
-            exit 1
-          fi
+          poll_aurick_run() {
+            local RUN_ID="$1"
+            local LAST_SEQ=0
+            while true; do
+              timeout 4 curl -sS -N "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events" \
+                -H "x-api-key: $(aurick_api_key)" \
+                -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 15 | while IFS= read -r line || true; do
+                case "$line" in
+                  id:*) LAST_SEQ="${line#id: }" ;;
+                  event:*) EVT="${line#event: }" ;;
+                  data:*) echo "[aurick:event:${EVT:-progress}] ${line#data: }" ;;
+                esac
+              done || true
+
+              RESP=$(curl -sS "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/wait?timeout=55" -H "x-api-key: $(aurick_api_key)")
+              STATUS=$(echo "$RESP" | jq -r '.status // empty')
+              STATE=$(echo "$RESP" | jq -r '.data.state // empty')
+              CONCLUSION=$(echo "$RESP" | jq -r '.data.conclusion // empty')
+              DETAIL=$(echo "$RESP" | jq -r '.data.status_detail // empty')
+              if [ -n "$DETAIL" ] && [ "$DETAIL" != "null" ]; then
+                echo "[aurick] $DETAIL"
+              fi
+              if [ "$STATUS" = "completed" ] || [ "$STATE" = "completed" ] || [ "$STATE" = "cancelled" ]; then
+                echo "Conclusion: $CONCLUSION"
+                if [ "$CONCLUSION" = "success" ] && [ "$STATE" != "cancelled" ]; then return 0; fi
+                echo "[aurick] Run $RUN_ID failed — state=$STATE conclusion=$CONCLUSION"
+                aurick_cancel_run_if_active "$RUN_ID" || true
+                return 1
+              fi
+              sleep 3
+            done
+          }
+          poll_aurick_run "$RUN_ID"
