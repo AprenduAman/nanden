@@ -87,22 +87,34 @@ jobs:
           poll_aurick_run() {
             local RUN_ID="$1"
             local LAST_SEQ=0
+            local EVT=progress
             while true; do
-              timeout 4 curl -sS -N "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events" \
-                -H "x-api-key: $(aurick_api_key)" \
-                -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 15 | while IFS= read -r line || true; do
+              echo "[aurick] polling run $RUN_ID (events after seq $LAST_SEQ)..."
+            while IFS= read -r line || true; do
                 case "$line" in
                   id:*) LAST_SEQ="${line#id: }" ;;
                   event:*) EVT="${line#event: }" ;;
-                  data:*) echo "[aurick:event:${EVT:-progress}] ${line#data: }" ;;
+                  data:*) echo "[aurick:event:${EVT}] ${line#data: }" ;;
                 esac
-              done || true
+              done < <(timeout 5 curl -sS -N "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/events" \
+                -H "x-api-key: $(aurick_api_key)" \
+                -H "Last-Event-ID: $LAST_SEQ" 2>/dev/null | head -n 40) || true
 
-              RESP=$(curl -sS "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/wait?timeout=55" -H "x-api-key: $(aurick_api_key)")
+              if ! RESP=$(curl -sS --max-time 70 "$(aurick_api_base)/cicd/v1/runs/$RUN_ID/wait?timeout=55" \
+                -H "x-api-key: $(aurick_api_key)"); then
+                echo "[aurick] wait request failed (curl exit $?)"
+                sleep 5
+                continue
+              fi
               STATUS=$(echo "$RESP" | jq -r '.status // empty')
               STATE=$(echo "$RESP" | jq -r '.data.state // empty')
               CONCLUSION=$(echo "$RESP" | jq -r '.data.conclusion // empty')
               DETAIL=$(echo "$RESP" | jq -r '.data.status_detail // empty')
+              PASSED=$(echo "$RESP" | jq -r '.data.counts.passed // 0')
+              FAILED=$(echo "$RESP" | jq -r '.data.counts.failed // 0')
+              PENDING=$(echo "$RESP" | jq -r '.data.counts.pending // 0')
+              TOTAL=$(echo "$RESP" | jq -r '.data.counts.total // 0')
+              echo "[aurick] status=$STATUS state=$STATE passed=$PASSED failed=$FAILED pending=$PENDING total=$TOTAL"
               if [ -n "$DETAIL" ] && [ "$DETAIL" != "null" ]; then
                 echo "[aurick] $DETAIL"
               fi
